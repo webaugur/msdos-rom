@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use term::{RawMode, Screen, Stream};
 use x86_realmode::bios::layout::{BDA_SEG, STOP_EXIT};
-use x86_realmode::bios::{load_option_rom, Bios, BiosConfig, BiosHost, DiskBackend, ImageDisk, RtcTime};
+use x86_realmode::bios::{load_option_rom, PcBus, Bios, BiosConfig, BiosHost, DiskBackend, ImageDisk, RtcTime};
 use x86_realmode::uart::{int14, Uart16550};
 use x86_realmode::{BusyWait, Cpu, CpuModel, FlatMemory, HookAction, Hooks, IntAction, IoBus, Machine, Stop};
 
@@ -64,6 +64,44 @@ impl IoBus for PortIo {
                 }
             }
         }
+    }
+}
+
+/// Motherboard devices (PIT, PIC, PPI, CGA/MDA status, DMA) with the COM ports behind them.
+/// The 8253 is kept in step with wall-clock time at every timer port access, so PIT-timed
+/// benchmarks (TOPBENCH's ZTIMER) measure real elapsed time of the emulated code.
+struct Bus {
+    pc: PcBus<PortIo>,
+    t0: Instant,
+    synced: u64,
+}
+
+impl Bus {
+    /// Advance the PIT to "now"; `minus` input ticks are left for the model's own read step.
+    fn sync(&mut self, minus: u64) {
+        let total = (self.t0.elapsed().as_nanos() * 1_193_182 / 1_000_000_000) as u64;
+        let delta = total.saturating_sub(self.synced);
+        if delta > minus {
+            self.pc.pit.advance((delta - minus).min(u32::MAX as u64) as u32);
+        }
+        self.synced += delta.max(minus);
+    }
+}
+
+impl IoBus for Bus {
+    fn in8(&mut self, port: u16) -> u8 {
+        if (0x40..=0x42).contains(&port) {
+            self.sync(0);
+        }
+        self.pc.in8(port)
+    }
+    fn out8(&mut self, port: u16, v: u8) {
+        if port == 0x43 {
+            // a counter-latch command makes the model step READ_STEP ticks itself
+            let latch = v & 0x30 == 0 && v >> 6 != 3;
+            self.sync(if latch { x86_realmode::bios::Pit8253::READ_STEP as u64 } else { 0 });
+        }
+        self.pc.out8(port, v)
     }
 }
 
@@ -343,7 +381,7 @@ impl Input {
 }
 
 impl Glue {
-    fn setup_shell(&mut self, m: &mut Machine<FlatMemory, PortIo>) {
+    fn setup_shell(&mut self, m: &mut Machine<FlatMemory, Bus>) {
         self.shell_started = true;
         let dbg = std::env::var_os("MSDOS_DEBUG").is_some();
         if dbg {
@@ -377,14 +415,14 @@ impl Glue {
             write_banner_to_screen(m, &self.banner);
         }
     }
-    fn cur_psp(&self, m: &mut Machine<FlatMemory, PortIo>) -> u16 {
+    fn cur_psp(&self, m: &mut Machine<FlatMemory, Bus>) -> u16 {
         let seg = m.read16(0, 0x21 * 4 + 2);
         m.read16(seg, redir::SDA + redir::SDA_PSP)
     }
 }
 
 /// Clear the text screen and print the banner lines at the top (before COMMAND.COM starts).
-fn write_banner_to_screen(m: &mut Machine<FlatMemory, PortIo>, lines: &[String]) {
+fn write_banner_to_screen(m: &mut Machine<FlatMemory, Bus>, lines: &[String]) {
     let seg = if m.read8(BDA_SEG, 0x49) == 7 { 0xB000 } else { 0xB800 };
     for i in 0..2000u16 {
         m.write16(seg, i * 2, 0x0720);
@@ -421,8 +459,8 @@ fn write_banner_to_screen(m: &mut Machine<FlatMemory, PortIo>, lines: &[String])
     m.write16(BDA_SEG, 0x50, row << 8);
 }
 
-impl Hooks<FlatMemory, PortIo> for Glue {
-    fn interrupt(&mut self, m: &mut Machine<FlatMemory, PortIo>, v: u8) -> IntAction {
+impl Hooks<FlatMemory, Bus> for Glue {
+    fn interrupt(&mut self, m: &mut Machine<FlatMemory, Bus>, v: u8) -> IntAction {
         match v {
             0x2F if m.cpu.ah() == 0x11 => {
                 if self.redir.int2f(m) {
@@ -479,10 +517,10 @@ impl Hooks<FlatMemory, PortIo> for Glue {
             _ => IntAction::Chain,
         }
     }
-    fn trap(&mut self, m: &mut Machine<FlatMemory, PortIo>, cs: u16, ip: u16) -> HookAction {
+    fn trap(&mut self, m: &mut Machine<FlatMemory, Bus>, cs: u16, ip: u16) -> HookAction {
         self.bios.handle_trap(m, cs, ip)
     }
-    fn busy_wait(&mut self, _m: &mut Machine<FlatMemory, PortIo>, _cs: u16, _ip: u16, _n: u32) -> BusyWait {
+    fn busy_wait(&mut self, _m: &mut Machine<FlatMemory, Bus>, _cs: u16, _ip: u16, _n: u32) -> BusyWait {
         BusyWait::Skip
     }
 }
@@ -710,7 +748,10 @@ fn run(o: Opts, _login: bool) -> i32 {
         input: Input { fd: 0, decoder: KeyDecoder::new(), cp: cp.clone(), eof: false, esc_at: None, breaks: 0, enabled: true },
     };
 
-    let mut m = Machine::new(CpuModel::I8086, FlatMemory::new(), PortIo { uarts: uarts.clone() });
+    let mut m = Machine::new(CpuModel::I8086, FlatMemory::new(), Bus { pc: PcBus::new(PortIo { uarts: uarts.clone() }), t0: Instant::now(), synced: 0 });
+    m.io.pc.configure(&glue.bios.cfg);
+    // What a PC BIOS POST leaves in the 8259 mask: timer, keyboard, cascade/FDC enabled.
+    m.io.pc.pic.imr = 0xB8;
     for (i, r) in o.roms.iter().enumerate() {
         let img = match std::fs::read(r) {
             Ok(x) => x,
@@ -731,9 +772,11 @@ fn run(o: Opts, _login: bool) -> i32 {
     let mut last_render = Instant::now() - Duration::from_secs(1);
     let mut halted_eof_since: Option<Instant> = None;
     let mut sent_exit = false;
-    let tick = Duration::from_nanos(54_925_400);
+    let mut tick = Duration::from_nanos(54_925_400);
+    let debug = std::env::var_os("MSDOS_DEBUG").is_some();
+    let mut last_dbg = Instant::now();
     let code: i32 = loop {
-        let stop = m.run(&mut glue, 200_000);
+        let stop = m.run(&mut glue, 20_000);
         let mut waiting = glue.idle_polls > 200;
         match stop {
             Stop::InstructionLimit => {}
@@ -761,10 +804,19 @@ fn run(o: Opts, _login: bool) -> i32 {
                 break 70;
             }
         }
-        // timer
+        // Timer: the 8253 runs on wall-clock time (1.193182 MHz), so PIT-based benchmarks
+        // (TOPBENCH, ZTIMER) measure real elapsed time; IRQ 0 follows channel 0's period.
+        m.io.sync(0);
+        let period = match (m.io.pc.pit.is_running(0), m.io.pc.pit.reload(0)) {
+            (true, 0) | (false, _) => 65536u64,
+            (true, n) => n as u64,
+        };
+        tick = Duration::from_nanos(period * 1_000_000_000 / 1_193_182);
         while last_tick.elapsed() >= tick {
             last_tick += tick;
-            glue.bios.tick(&mut m);
+            if m.io.pc.pic.imr & 1 == 0 {
+                glue.bios.tick(&mut m);
+            }
             if last_tick.elapsed() > tick * 20 {
                 last_tick = Instant::now();
             }
@@ -808,7 +860,7 @@ fn run(o: Opts, _login: bool) -> i32 {
         for (i, u) in uarts.borrow_mut().iter_mut().enumerate() {
             if let Some(u) = u {
                 u.poll();
-                if u.irq_pending() {
+                if u.irq_pending() && m.io.pc.pic.imr & (1 << (COM_VECTORS[i] - 8)) == 0 {
                     m.raise_irq(COM_VECTORS[i]);
                 }
             }
@@ -825,6 +877,13 @@ fn run(o: Opts, _login: bool) -> i32 {
                 s.flush(&mut stdout);
             }
             last_render = Instant::now();
+        }
+        if debug && last_dbg.elapsed() > Duration::from_secs(1) {
+            last_dbg = Instant::now();
+            eprintln!("[msdos] {:04X}:{:04X} instr={} halted={} idle={} ax={:04X} bx={:04X} cx={:04X} dx={:04X} ds={:04X} es={:04X}", m.cpu.cs(), m.cpu.ip, m.instructions, m.is_halted(), glue.idle_polls, m.cpu.ax(), m.cpu.bx(), m.cpu.cx(), m.cpu.dx(), m.cpu.ds(), m.cpu.es());
+            let (cs, ip) = (m.cpu.cs(), m.cpu.ip);
+            let bytes: Vec<String> = (0..48u16).map(|i| format!("{:02X}", m.read8(cs, ip.wrapping_sub(24).wrapping_add(i)))).collect();
+            eprintln!("[msdos]   code@-24: {}", bytes.join(" "));
         }
         let sig = SIG_TERM.load(Ordering::SeqCst);
         if sig != 0 {
@@ -843,7 +902,7 @@ fn run(o: Opts, _login: bool) -> i32 {
 }
 
 /// Move queued host keys into the BIOS keyboard buffer while it has room (15 keys).
-fn feed_keys(glue: &mut Glue, m: &mut Machine<FlatMemory, PortIo>) {
+fn feed_keys(glue: &mut Glue, m: &mut Machine<FlatMemory, Bus>) {
     let mut fed = false;
     while let Some(&(s, a)) = glue.bios.host.keys.front() {
         let head = m.read16(BDA_SEG, 0x1A);
@@ -866,7 +925,7 @@ fn feed_keys(glue: &mut Glue, m: &mut Machine<FlatMemory, PortIo>) {
     }
 }
 
-fn render(m: &mut Machine<FlatMemory, PortIo>, s: &mut Screen, out: &mut impl Write) {
+fn render(m: &mut Machine<FlatMemory, Bus>, s: &mut Screen, out: &mut impl Write) {
     let mode = m.read8(BDA_SEG, 0x49);
     let seg = if mode == 7 { 0xB000 } else { 0xB800 };
     let page_off = m.read16(BDA_SEG, 0x4E);
