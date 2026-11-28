@@ -1,3 +1,4 @@
 /work/
 /out/
 *.lst
+/dosrun/target/
