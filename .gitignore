@@ -2,3 +2,4 @@
 /out/
 *.lst
 /dosrun/target/
+__pycache__/
