@@ -42,6 +42,10 @@ def main():
                     help="timestamp for directory entries (default 1988-10-06, reproducible)")
     ap.add_argument("--serial", type=lambda s: int(s, 0), default=0x19881006)
     ap.add_argument("--trim", action="store_true", help="omit trailing never-used sectors")
+    ap.add_argument("--romdisk-free-kb", type=int, default=None,
+                    help="standard layout, but keep only the files plus this much free space: clusters "
+                         "past that are marked bad (FF7) and the image is truncated there. DOS 4 ignores "
+                         "non-standard BPBs on diskettes, so this is how a small ROM/RAM disk stays honest.")
     ap.add_argument("--used-out", help="write number of meaningful sectors to this file")
     ap.add_argument("-o", "--out", required=True)
     ap.add_argument("files", nargs="+", help="host files; prefix with '+' to mark hidden/system/readonly")
@@ -130,7 +134,17 @@ def main():
     o = (1 + a.fats * fatsz) * 512
     img[o:o + len(root)] = root
     used = data_start + (cl - 2) * spc
-    if a.trim:
+    if a.romdisk_free_kb is not None:
+        keep_cl = (cl - 2) + (a.romdisk_free_kb * 2 + spc - 1) // spc
+        keep_cl = min(keep_cl, ncl)
+        for k in range(2 + keep_cl, 2 + ncl):
+            setfat(k, 0xFF7)
+        for k in range(a.fats):
+            o = (1 + k * fatsz) * 512
+            img[o:o + len(fat)] = fat
+        used = data_start + keep_cl * spc
+        img = img[:used * 512]
+    elif a.trim:
         img = img[:used * 512]
     open(a.out, "wb").write(img)
     if a.used_out:
