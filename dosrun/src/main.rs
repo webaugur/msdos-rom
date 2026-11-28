@@ -319,9 +319,12 @@ struct Glue {
     env: Vec<u8>,
     start_drive: Option<u8>,
     banner: Vec<String>,
+    logo: Vec<String>,
     screen_banner: bool,
     idle_polls: u32,
     input: Input,
+    tick: Duration,
+    last_tick: Instant,
 }
 
 struct Input {
@@ -381,6 +384,26 @@ impl Input {
 }
 
 impl Glue {
+    /// Timer: the 8253 runs on wall-clock time, so PIT-based benchmarks (TOPBENCH, ZTIMER)
+    /// measure real elapsed time; IRQ 0 follows channel 0's programmed period.
+    fn service_timer(&mut self, m: &mut Machine<FlatMemory, Bus>) {
+        m.io.sync(0);
+        let period = match (m.io.pc.pit.is_running(0), m.io.pc.pit.reload(0)) {
+            (true, 0) | (false, _) => 65536u64,
+            (true, n) => n as u64,
+        };
+        self.tick = Duration::from_nanos(period * 1_000_000_000 / 1_193_182);
+        while self.last_tick.elapsed() >= self.tick {
+            self.last_tick += self.tick;
+            if m.io.pc.pic.imr & 1 == 0 {
+                self.bios.tick(m);
+            }
+            if self.last_tick.elapsed() > self.tick * 20 {
+                self.last_tick = Instant::now();
+            }
+        }
+    }
+
     fn setup_shell(&mut self, m: &mut Machine<FlatMemory, Bus>) {
         self.shell_started = true;
         let dbg = std::env::var_os("MSDOS_DEBUG").is_some();
@@ -396,8 +419,18 @@ impl Glue {
                 return;
             }
         }
-        if self.redir.mapped_count() > 0 && !self.redir.attach(m) {
-            self.banner.push("msdos: warning: unexpected DOS kernel layout; host drives unavailable".into());
+        if self.redir.mapped_count() > 0 {
+            if !self.redir.attach(m) {
+                self.banner.push("msdos: warning: unexpected DOS kernel layout; host drives unavailable".into());
+            } else if let Some(i) = self.redir.drives.iter().enumerate().rev().find(|(_, d)| d.is_some()).map(|(i, _)| i) {
+                if i >= self.redir.ncds {
+                    let msg = format!("msdos: this DOS image has LASTDRIVE={}; host drives past it are unavailable", (b'A' + self.redir.ncds as u8 - 1) as char);
+                    self.banner.push(msg.clone());
+                    if !self.screen_banner {
+                        eprintln!("{msg}");
+                    }
+                }
+            }
         }
         // Environment and command tail in the reserved block; patch SYSINIT's EXEC block.
         for (i, b) in self.env.iter().enumerate() {
@@ -412,7 +445,7 @@ impl Glue {
         m.write16(es, bx + 4, RESV_SEG);
         self.exec_psp = Some(self.cur_psp(m));
         if self.screen_banner {
-            write_banner_to_screen(m, &self.banner);
+            write_banner_to_screen(m, &self.logo, &self.banner);
         }
     }
     fn cur_psp(&self, m: &mut Machine<FlatMemory, Bus>) -> u16 {
@@ -421,42 +454,69 @@ impl Glue {
     }
 }
 
-/// Clear the text screen and print the banner lines at the top (before COMMAND.COM starts).
-fn write_banner_to_screen(m: &mut Machine<FlatMemory, Bus>, lines: &[String]) {
+/// Parse a logo.txt line: cells written as \x02 + attr hex + char hex.
+fn logo_cells(line: &str) -> Vec<(u8, u8)> {
+    line.split('\u{2}').filter(|c| c.len() >= 4).map(|c| (u8::from_str_radix(&c[0..2], 16).unwrap_or(7), u8::from_str_radix(&c[2..4], 16).unwrap_or(b' '))).collect()
+}
+
+/// Clear the text screen and draw the banner: the wizard on the left, text to its right
+/// (or below it when the logo is absent).
+fn write_banner_to_screen(m: &mut Machine<FlatMemory, Bus>, logo: &[String], text: &[String]) {
     let seg = if m.read8(BDA_SEG, 0x49) == 7 { 0xB000 } else { 0xB800 };
     for i in 0..2000u16 {
         m.write16(seg, i * 2, 0x0720);
     }
-    let mut row = 0u16;
-    for l in lines {
-        if row >= 22 {
-            break;
+    let cp = CodePage::new(437);
+    let mut logo_w = 0u16;
+    for (row, l) in logo.iter().enumerate().take(20) {
+        for (col, (attr, ch)) in logo_cells(l).into_iter().enumerate().take(40) {
+            m.write16(seg, (row as u16 * 80 + col as u16) * 2, (attr as u16) << 8 | ch as u16);
+            logo_w = logo_w.max(col as u16 + 1);
         }
-        let (attr, text) = match l.strip_prefix('\u{1}') {
-            Some(rest) => (0x0Bu8, rest),
-            None => (0x07u8, l.as_str()),
-        };
-        let mut col = 0u16;
-        // Lines may carry raw "cells" encoded as \u{2}<attr hex><char hex> pairs (logo art).
-        let bytes = text.as_bytes();
-        let mut j = 0;
-        while j < bytes.len() && col < 80 {
-            if bytes[j] == 2 && j + 4 < bytes.len() + 1 {
-                let h = std::str::from_utf8(&bytes[j + 1..j + 5]).unwrap_or("0720");
-                let v = u16::from_str_radix(h, 16).unwrap_or(0x0720);
-                m.write16(seg, (row * 80 + col) * 2, v.rotate_left(8));
-                j += 5;
-            } else {
-                let c = cp437::CodePage::new(437).encode(text[j..].chars().next().unwrap_or(' ')).unwrap_or(b'?');
-                let w = text[j..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-                m.write16(seg, (row * 80 + col) * 2, (attr as u16) << 8 | c as u16);
-                j += w;
-            }
-            col += 1;
-        }
-        row += 1;
     }
-    m.write16(BDA_SEG, 0x50, row << 8);
+    let (x0, y0) = if logo_w > 0 { (logo_w + 2, 3u16) } else { (0, 0) };
+    let mut row = y0;
+    for l in text {
+        let (attr, t) = match l.strip_prefix('\u{1}') {
+            Some(rest) => (0x0Bu16, rest),
+            None => (0x07u16, l.as_str()),
+        };
+        // wrap long lines into the space right of the logo
+        let chars: Vec<u8> = t.chars().map(|c| cp.encode(c).unwrap_or(b'?')).collect();
+        let width = (80 - x0) as usize;
+        for chunk in chars.chunks(width.max(1)).take(3) {
+            if row >= 24 {
+                break;
+            }
+            for (i, c) in chunk.iter().enumerate() {
+                m.write16(seg, (row * 80 + x0 + i as u16) * 2, attr << 8 | *c as u16);
+            }
+            row += 1;
+        }
+        if chars.is_empty() {
+            row += 1;
+        }
+    }
+    let end = (logo.len() as u16).max(row).min(23) + 1;
+    m.write16(BDA_SEG, 0x50, end << 8);
+}
+
+/// The logo as ANSI colour text for line-mode terminals.
+fn logo_ansi(logo: &[String], cp: &CodePage, utf8: bool) -> String {
+    let mut s = String::new();
+    for l in logo {
+        let mut last = None;
+        for (attr, ch) in logo_cells(l) {
+            if last != Some(attr) {
+                s += &term::sgr(attr, false);
+                last = Some(attr);
+            }
+            let g = cp.glyph(ch);
+            s.push(if utf8 { g } else { cp437::ascii_fallback(g) });
+        }
+        s += "\x1b[0m\n";
+    }
+    s
 }
 
 impl Hooks<FlatMemory, Bus> for Glue {
@@ -482,7 +542,7 @@ impl Hooks<FlatMemory, Bus> for Glue {
                     if Some(p) != self.exec_psp {
                         self.shell_psp = Some(p);
                         // Default drive switches once COMMAND.COM runs (SYSINIT loads it from A:).
-                        if let (Some(d), true) = (self.start_drive, self.redir.dos_seg != 0) {
+                        if let (Some(d), true) = (self.start_drive, self.redir.dos_seg != 0 && (self.start_drive.unwrap_or(0) as usize) < self.redir.ncds) {
                             m.write8(self.redir.dos_seg, redir::SDA + redir::SDA_CURDRV, d);
                         }
                     }
@@ -507,6 +567,7 @@ impl Hooks<FlatMemory, Bus> for Glue {
                         if self.idle_polls > 200 {
                             self.input.pump(5, &mut self.bios.host.keys);
                             feed_keys(self, m);
+                            self.service_timer(m);
                         }
                     } else {
                         self.idle_polls = 0;
@@ -591,12 +652,12 @@ fn run(o: Opts, _login: bool) -> i32 {
     let mut mapping: Vec<String> = Vec::new();
     for (l, p, ro) in &drives {
         if !p.is_dir() {
-            mapping.push(format!("  {l}:  (skipped: {} is not a directory)", p.display()));
+            mapping.push(format!("{l}:  (skipped: {} is not a directory)", p.display()));
             continue;
         }
         let ro = *ro || o.all_ro;
         redir.map(*l, p.clone(), ro);
-        mapping.push(format!("  {l}:  {}{}", p.display(), if ro { "  (read-only)" } else { "" }));
+        mapping.push(format!("{l}:  {}{}", p.display(), if ro { "  (read-only)" } else { "" }));
     }
 
     // Serial
@@ -619,7 +680,7 @@ fn run(o: Opts, _login: bool) -> i32 {
         if let Some((path, alias)) = p {
             uarts.borrow_mut()[i] = Some(Uart16550::new(TtySerial::new(path)));
             com_cfg[i] = COM_BASES[i];
-            mapping.push(format!("  COM{}: {}{}", i + 1, path.display(), alias.as_ref().map(|a| format!("  ({a})")).unwrap_or_default()));
+            mapping.push(format!("COM{}: {}{}", i + 1, path.display(), alias.as_ref().map(|a| format!("  ({a})")).unwrap_or_default()));
         }
     }
 
@@ -686,14 +747,15 @@ fn run(o: Opts, _login: bool) -> i32 {
     let show_banner = !o.quiet && interactive && stdout_tty;
     let mut banner: Vec<String> = Vec::new();
     if show_banner {
-        banner.extend(logo_lines());
-        banner.push(format!("\u{1}msdos {} - MS-DOS 4.00 (built from microsoft/MS-DOS) on the x86-realmode Rust BIOS", env!("CARGO_PKG_VERSION")));
+        banner.push(format!("\u{1}msdos {}: MS-DOS 4.00 from Microsoft's MIT source", env!("CARGO_PKG_VERSION")));
+        banner.push("on the x86-realmode Rust BIOS".into());
+        banner.push(String::new());
         for l in &o.motd {
             banner.push(l.clone());
         }
         banner.extend(mapping.iter().cloned());
-        banner.push("  Type EXIT to leave.".into());
         banner.push(String::new());
+        banner.push("Type EXIT to leave.".into());
     } else if !o.quiet && (o.verbose || (stderr_tty && interactive)) {
         for l in &mapping {
             eprintln!("{l}");
@@ -722,12 +784,10 @@ fn run(o: Opts, _login: bool) -> i32 {
     };
     let stream = if full_screen { None } else { Some(Stream::new(cp.clone(), utf8)) };
     if !full_screen && show_banner {
-        let mut s = Stream::new(cp.clone(), utf8);
+        let _ = write!(stdout, "{}", logo_ansi(&logo_lines(), &cp, utf8));
         for l in &banner {
-            let plain: String = l.trim_start_matches('\u{1}').chars().filter(|c| *c != '\u{2}').collect();
-            let _ = writeln!(stdout, "{}", if l.contains('\u{2}') { String::new() } else { plain });
+            let _ = writeln!(stdout, "{}", l.trim_start_matches('\u{1}'));
         }
-        s.flush(&mut stdout);
     }
 
     let host = Host { keys: VecDeque::new(), stream, floppy, uarts: uarts.clone() };
@@ -743,8 +803,11 @@ fn run(o: Opts, _login: bool) -> i32 {
         env,
         start_drive,
         banner,
+        logo: if show_banner { logo_lines() } else { Vec::new() },
         screen_banner: full_screen && show_banner,
         idle_polls: 0,
+        tick: Duration::from_nanos(54_925_400),
+        last_tick: Instant::now(),
         input: Input { fd: 0, decoder: KeyDecoder::new(), cp: cp.clone(), eof: false, esc_at: None, breaks: 0, enabled: true },
     };
 
@@ -768,11 +831,9 @@ fn run(o: Opts, _login: bool) -> i32 {
     }
     glue.bios.boot_hle(&mut m, 0);
 
-    let mut last_tick = Instant::now();
     let mut last_render = Instant::now() - Duration::from_secs(1);
     let mut halted_eof_since: Option<Instant> = None;
     let mut sent_exit = false;
-    let mut tick = Duration::from_nanos(54_925_400);
     let debug = std::env::var_os("MSDOS_DEBUG").is_some();
     let mut last_dbg = Instant::now();
     let code: i32 = loop {
@@ -781,7 +842,7 @@ fn run(o: Opts, _login: bool) -> i32 {
         match stop {
             Stop::InstructionLimit => {}
             Stop::Halted => {
-                let wait = tick.saturating_sub(last_tick.elapsed()).as_millis() as i32;
+                let wait = glue.tick.saturating_sub(glue.last_tick.elapsed()).as_millis() as i32;
                 let flush_ms = if full_screen && last_render.elapsed() > Duration::from_millis(15) { 0 } else { wait.max(1) };
                 if let Some(s) = screen.as_mut() {
                     render(&mut m, s, &mut stdout);
@@ -804,23 +865,7 @@ fn run(o: Opts, _login: bool) -> i32 {
                 break 70;
             }
         }
-        // Timer: the 8253 runs on wall-clock time (1.193182 MHz), so PIT-based benchmarks
-        // (TOPBENCH, ZTIMER) measure real elapsed time; IRQ 0 follows channel 0's period.
-        m.io.sync(0);
-        let period = match (m.io.pc.pit.is_running(0), m.io.pc.pit.reload(0)) {
-            (true, 0) | (false, _) => 65536u64,
-            (true, n) => n as u64,
-        };
-        tick = Duration::from_nanos(period * 1_000_000_000 / 1_193_182);
-        while last_tick.elapsed() >= tick {
-            last_tick += tick;
-            if m.io.pc.pic.imr & 1 == 0 {
-                glue.bios.tick(&mut m);
-            }
-            if last_tick.elapsed() > tick * 20 {
-                last_tick = Instant::now();
-            }
-        }
+        glue.service_timer(&mut m);
         // input
         glue.input.pump(0, &mut glue.bios.host.keys);
         if glue.input.breaks > 0 {

@@ -243,11 +243,13 @@ pub struct Redir {
     pub dos_seg: u16,
     pub trace: bool,
     cds: (u16, u16),
+    /// Number of CDS entries (LASTDRIVE); drives at or past it are not reachable.
+    pub ncds: usize,
 }
 
 impl Redir {
     pub fn new() -> Redir {
-        Redir { drives: Default::default(), files: HashMap::new(), next_id: 1, dir_ids: Vec::new(), dos_seg: 0, cds: (0, 0), trace: std::env::var_os("MSDOS_TRACE_REDIR").is_some() }
+        Redir { drives: Default::default(), files: HashMap::new(), next_id: 1, dir_ids: Vec::new(), dos_seg: 0, cds: (0, 0), ncds: 0, trace: std::env::var_os("MSDOS_TRACE_REDIR").is_some() }
     }
 
     pub fn map(&mut self, letter: char, root: PathBuf, read_only: bool) {
@@ -271,6 +273,7 @@ impl Redir {
         let cds_seg = m.read16(seg, LOL + 0x18);
         let ncds = m.read8(seg, LOL + 0x21) as usize;
         self.cds = (cds_seg, cds_off);
+        self.ncds = ncds;
         for d in 0..26usize.min(ncds) {
             if self.drives[d].is_none() {
                 continue;

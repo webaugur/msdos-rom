@@ -89,5 +89,6 @@ esac
 install_tools
 MSDOS_BIN=$(msdos_bin)
 exec "$MSDOS_BIN" --drive "T=$TOOLS" --path 'T:\' --cd T \
-    --motd "  Benchmarks on T:  TOPBENCH 0.40c (Trixter, MIT)   - type TOPBENCH, or TYPE BENCH.TXT" \
+    --motd "Benchmarks on T: TOPBENCH 0.40c (Trixter, MIT)" \
+    --motd "Run TOPBENCH; TYPE BENCH.TXT for notes" \
     "$@"

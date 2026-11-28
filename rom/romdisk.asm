@@ -55,9 +55,14 @@ rom_start:
         db      "MSDOSROM"
         times   40h-($-rom_start) db 0
 
+%ifndef LOGO_TICKS
+LOGO_TICKS equ 27                       ; wizard stays ~1.5 s (18.2 ticks/s); a key skips
+%endif
 banner  db      13,10,"MS-DOS 4.00 ROM disk (msdos-rom) - hold Shift to skip",13,10,0
-msg_chunks db   "ROM disk: chunk missing or mismatched, skipping",13,10,0
-msg_mem db      "ROM disk: not enough memory, skipping",13,10,0
+msg_dragons db  13,10,"   Here be dragons!",13,10,10,"   ",0
+msg_retry db    13,10,"   Press any key to retry, Esc to boot from the next device.",13,10,0
+msg_chunks db   "ROM disk: a ROM chunk is missing or from another build",13,10,0
+msg_mem db      "ROM disk: not enough memory to unpack",13,10,0
 msg_unz db      "Decompressing...",0
 msg_boot db     13,10,"Booting ROM disk as A:",13,10,0
 msg_bad db      "ROM disk: boot sector read failed",13,10,0
@@ -138,12 +143,17 @@ int19_body:
         test    byte [17h], 03h         ; either Shift held?
         pop     ds
         jnz     .skip
+%ifdef LOGO
+        call    show_logo
+        call    logo_wait
+%endif
         mov     si, banner
         call    puts
         call    find_chunks
         jnc     .found
         mov     si, msg_chunks
-        call    puts
+.fail:  call    dragons                 ; ZF = retry
+        je      int19_body
 .skip:  ; give INT 19h back to the BIOS and chain
         xor     ax, ax
         mov     es, ax
@@ -172,8 +182,7 @@ int19_body:
         jae     .memok
         pop     ds
         mov     si, msg_mem
-        call    puts
-        jmp     .skip
+        jmp     .fail
 .memok: sub     ax, bx
         mov     [13h], ax
         pop     ds
@@ -203,6 +212,7 @@ int19_body:
         mov     si, msg_boot
         call    puts
         ; read the boot sector through INT 13h (our handler) and go
+.rdboot:
         mov     cx, 3
 .rd:    push    cx
         xor     ax, ax
@@ -216,13 +226,124 @@ int19_body:
         jnc     .go
         loop    .rd
         mov     si, msg_bad
-        call    puts
+        call    dragons
+        je      .rdboot                 ; retry only the read: INT 13h is already hooked
         jmp     .skip
 .go:    xor     ax, ax
         mov     ds, ax
         mov     es, ax
         xor     dx, dx
         jmp     0000h:7C00h
+
+; Boot-fail screen: (wizard,) "Here be dragons", the message at CS:SI, and a retry
+; prompt.  Returns ZF=1 to retry, ZF=0 for Esc (boot the next device).
+dragons:
+        push    si
+%ifdef LOGO
+        call    show_logo
+%else
+        mov     ax, 0600h               ; clear screen
+        mov     bh, 07h
+        xor     cx, cx
+        mov     dx, 184Fh
+        int     10h
+        mov     ah, 02h
+        xor     bx, bx
+        xor     dx, dx
+        int     10h
+%endif
+        mov     si, msg_dragons
+        call    puts
+        pop     si
+        call    puts
+        mov     si, msg_retry
+        call    puts
+        xor     ah, ah
+        int     16h
+        cmp     al, 1Bh
+        je      .esc
+        cmp     al, al                  ; ZF = 1
+        ret
+.esc:   or      al, al                  ; ZF = 0 (AL = 1Bh)
+        ret
+
+%ifdef LOGO
+; Clear the screen and draw the IndianaDell wizard (RLE cells, see tools/mklogo.py) centred
+; at the top of the text screen, straight into video RAM (B000 on MDA, else B800);
+; leaves the cursor under it.  8088-safe, no port I/O.
+show_logo:
+        push    ds
+        push    es
+        mov     ax, 0600h
+        mov     bh, 07h
+        xor     cx, cx
+        mov     dx, 184Fh
+        int     10h
+        mov     ax, 40h
+        mov     ds, ax
+        mov     ax, 0B800h
+        cmp     byte [49h], 7
+        jne     .cga
+        mov     ah, 0B0h
+.cga:   mov     es, ax
+        push    cs
+        pop     ds
+        mov     si, logo_data
+        mov     di, (80-LOGO_W)/2*2
+        xor     dx, dx                  ; DL = column within the logo row
+        cld
+.run:   lodsb
+        or      al, al
+        jz      .done
+        mov     cl, al
+        shr     cl, 1
+        shr     cl, 1
+        shr     cl, 1                   ; CL = count
+        and     al, 7
+        mov     bx, logo_glyphs
+        xlat                            ; AL = character
+        mov     ah, [si]                ; AH = attribute
+        inc     si
+        xor     ch, ch
+.cell:  stosw
+        inc     dl
+        cmp     dl, LOGO_W
+        jb      .same
+        xor     dl, dl
+        add     di, (80-LOGO_W)*2       ; next screen row
+.same:  loop    .cell
+        jmp     .run
+.done:  mov     ah, 02h
+        xor     bx, bx
+        mov     dx, LOGO_H*256
+        int     10h
+        pop     es
+        pop     ds
+        ret
+logo_glyphs db  20h, 0DFh, 0DCh, 0DBh, 08h, 20h, 20h, 20h
+
+; Keep the wizard up for LOGO_TICKS timer ticks; any key ends it early (and is eaten).
+logo_wait:
+        push    ds
+        mov     ax, 40h
+        mov     ds, ax
+        mov     bx, [6Ch]
+.w:     mov     ah, 01h
+        int     16h
+        jnz     .key
+        mov     ax, [6Ch]
+        sub     ax, bx
+        cmp     ax, LOGO_TICKS
+        jb      .w
+        pop     ds
+        ret
+.key:   xor     ah, ah
+        int     16h
+        pop     ds
+        ret
+
+%include LOGO
+%endif
 
 ; Equipment word: make sure BIOS/DOS see >= 1 floppy; if a physical drive 0
 ; exists it is remapped to B: by the INT 13h stub.

@@ -36,17 +36,22 @@ $(OUT)/romdisk.img: $(B)/IO.SYS files/CONFIG.SYS files/AUTOEXEC.BAT tools/mkfat1
 
 # 3. option ROMs (code is position independent: any 2 KB boundary C000-F7FF, so the card's
 #    address jumper picks C800/D000/E000 without rebuilding)
+# LZMA variants have ~200 bytes to spare: text banner + text "Here be dragons" screen.
+# Raw variants have KBs to spare: they also show the IndianaDell wizard (rom/logo-rom.inc).
 $(OUT)/romdisk.bin: rom/romdisk.asm
 	@mkdir -p $(OUT)
 	nasm -f bin -o $@ rom/romdisk.asm
+$(OUT)/romdisk-logo.bin: rom/romdisk.asm rom/logo-rom.inc
+	@mkdir -p $(OUT)
+	nasm -f bin -DLOGO='"rom/logo-rom.inc"' -o $@ rom/romdisk.asm
 $(IMG)/rom64z.bin: $(OUT)/romdisk.bin $(OUT)/romdisk.img tools/mkrom.py
 	$(PY) tools/mkrom.py --code $(OUT)/romdisk.bin --image $(OUT)/romdisk.img --chunk 65536 --lzma -o $(IMG)/rom64z
 $(IMG)/rom2x32z-0.bin: $(OUT)/romdisk.bin $(OUT)/romdisk.img tools/mkrom.py
 	$(PY) tools/mkrom.py --code $(OUT)/romdisk.bin --image $(OUT)/romdisk.img --chunk 32768 --lzma -o $(IMG)/rom2x32z
-$(IMG)/rom2x64-0.bin: $(OUT)/romdisk.bin $(OUT)/romdisk.img tools/mkrom.py
-	$(PY) tools/mkrom.py --code $(OUT)/romdisk.bin --image $(OUT)/romdisk.img --chunk 65536 -o $(IMG)/rom2x64
-$(IMG)/rom4x32-0.bin: $(OUT)/romdisk.bin $(OUT)/romdisk.img tools/mkrom.py
-	$(PY) tools/mkrom.py --code $(OUT)/romdisk.bin --image $(OUT)/romdisk.img --chunk 32768 -o $(IMG)/rom4x32
+$(IMG)/rom2x64-0.bin: $(OUT)/romdisk-logo.bin $(OUT)/romdisk.img tools/mkrom.py
+	$(PY) tools/mkrom.py --code $(OUT)/romdisk-logo.bin --image $(OUT)/romdisk.img --chunk 65536 -o $(IMG)/rom2x64
+$(IMG)/rom4x32-0.bin: $(OUT)/romdisk-logo.bin $(OUT)/romdisk.img tools/mkrom.py
+	$(PY) tools/mkrom.py --code $(OUT)/romdisk-logo.bin --image $(OUT)/romdisk.img --chunk 32768 -o $(IMG)/rom4x32
 
 roms: $(IMG)/rom64z.bin $(IMG)/rom2x32z-0.bin $(IMG)/rom2x64-0.bin $(IMG)/rom4x32-0.bin
 images: $(IMG)/msdos.img $(IMG)/msdos-360k.img roms
