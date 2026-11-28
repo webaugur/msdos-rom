@@ -1,0 +1,14 @@
+*.ASM	text eol=crlf
+*.BAT	text eol=crlf
+*.H	text eol=crlf
+*.INC	text eol=crlf
+*.INI	text eol=crlf
+*.MSG	text eol=crlf
+*.PRT	text eol=crlf
+*.SKL	text eol=crlf
+*.MAC	text eol=crlf
+GRAPHICS.PRO	text eol=crlf
+LOCSCR	text eol=crlf
+MAKEFILE	text eol=crlf
+USA.INF	text eol=crlf
+ZERO.DAT	text eol=crlf

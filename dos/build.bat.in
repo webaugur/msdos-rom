@@ -1,0 +1,12 @@
+@echo off
+mount d @V40@
+d:
+cd src
+call setenv
+rem SETENV.BAT points LIB/INCLUDE at the wrong place; the shipped ones live in TOOLS\BLD.
+set LIB=%BAKROOT%\src\tools\bld\lib
+set INCLUDE=%BAKROOT%\src\tools\bld\inc
+nmake > d:\BUILD.LOG
+mkdir out
+call cpy out >> d:\BUILD.LOG
+exit
