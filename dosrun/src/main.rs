@@ -81,7 +81,7 @@ impl BiosHost for Host {
         }
     }
     fn poll_key(&mut self) -> Option<(u8, u8)> {
-        self.keys.pop_front()
+        None // keys are moved into the BDA buffer by `feed_keys`, only while it has room
     }
     fn rtc(&mut self) -> Option<RtcTime> {
         let tm = local_tm();
@@ -468,6 +468,7 @@ impl Hooks<FlatMemory, PortIo> for Glue {
                         self.idle_polls += 1;
                         if self.idle_polls > 200 {
                             self.input.pump(5, &mut self.bios.host.keys);
+                            feed_keys(self, m);
                         }
                     } else {
                         self.idle_polls = 0;
@@ -622,14 +623,14 @@ fn run(o: Opts, _login: bool) -> i32 {
     let tail_text = match &o.command {
         Some(c) => {
             let enc: Vec<u8> = c.chars().map(|ch| cp.encode(ch).unwrap_or(b'?')).collect();
-            let mut t = b" A:\\ /C ".to_vec();
+            let mut t = b" /C ".to_vec();
             t.extend_from_slice(&enc);
             t
         }
-        None => b" A:\\".to_vec(),
+        None => Vec::new(),
     };
     if tail_text.len() > 126 {
-        eprintln!("msdos: command too long for COMMAND /C (max {} characters)", 126 - 8);
+        eprintln!("msdos: command too long for COMMAND /C (max {} characters)", 126 - 4);
         return 2;
     }
     let mut tail = vec![tail_text.len() as u8];
@@ -706,7 +707,7 @@ fn run(o: Opts, _login: bool) -> i32 {
         banner,
         screen_banner: full_screen && show_banner,
         idle_polls: 0,
-        input: Input { fd: 0, decoder: KeyDecoder::new(), cp: cp.clone(), eof: false, esc_at: None, breaks: 0, enabled: o.command.is_none() || stdin_tty },
+        input: Input { fd: 0, decoder: KeyDecoder::new(), cp: cp.clone(), eof: false, esc_at: None, breaks: 0, enabled: true },
     };
 
     let mut m = Machine::new(CpuModel::I8086, FlatMemory::new(), PortIo { uarts: uarts.clone() });
@@ -733,6 +734,7 @@ fn run(o: Opts, _login: bool) -> i32 {
     let tick = Duration::from_nanos(54_925_400);
     let code: i32 = loop {
         let stop = m.run(&mut glue, 200_000);
+        let mut waiting = glue.idle_polls > 200;
         match stop {
             Stop::InstructionLimit => {}
             Stop::Halted => {
@@ -746,23 +748,7 @@ fn run(o: Opts, _login: bool) -> i32 {
                     s.flush(&mut stdout);
                 }
                 glue.input.pump(flush_ms.max(1).min(wait.max(1)), &mut glue.bios.host.keys);
-                if glue.input.eof && glue.bios.host.keys.is_empty() {
-                    if o.command.is_none() && !sent_exit {
-                        for c in b"\rEXIT\r" {
-                            glue.bios.host.keys.push_back((keys::scan_for_ascii(*c), *c));
-                        }
-                        sent_exit = true;
-                    } else if o.command.is_some() {
-                        let t = *halted_eof_since.get_or_insert_with(Instant::now);
-                        if t.elapsed() > Duration::from_secs(2) {
-                            if let Some(s) = glue.bios.host.stream.as_mut() {
-                                s.flush(&mut stdout);
-                            }
-                            eprintln!("\nmsdos: DOS is waiting for keyboard input but stdin is closed; giving up");
-                            break 124;
-                        }
-                    }
-                }
+                waiting = true;
             }
             Stop::Host(c) if c & 0xFFFF_0000 == EXIT_TAG => break (c & 0xFF) as i32,
             Stop::Host(c) if c == STOP_EXIT => break 0,
@@ -792,8 +778,31 @@ fn run(o: Opts, _login: bool) -> i32 {
             glue.bios.host.keys.push_back((0, 0));
             m.raise_irq(0x1B);
         }
-        if !glue.bios.host.keys.is_empty() {
-            m.raise_irq(0x09);
+        feed_keys(&mut glue, &mut m);
+        // stdin closed while DOS waits for a key: leave the shell (interactive) or give up (-c)
+        if waiting && glue.input.eof && glue.bios.host.keys.is_empty() {
+            if o.command.is_none() {
+                if !sent_exit {
+                    for c in b"\rEXIT\r" {
+                        glue.bios.host.keys.push_back((keys::scan_for_ascii(*c), *c));
+                    }
+                    sent_exit = true;
+                }
+            } else if !sent_exit {
+                // DOS end-of-file on the console is Ctrl-Z (lets FIND, MORE, SORT finish)
+                glue.bios.host.keys.push_back((0x2C, 0x1A));
+                glue.bios.host.keys.push_back((0x1C, 0x0D));
+                sent_exit = true;
+            } else {
+                let t = *halted_eof_since.get_or_insert_with(Instant::now);
+                if t.elapsed() > Duration::from_secs(2) {
+                    if let Some(s) = glue.bios.host.stream.as_mut() {
+                        s.flush(&mut stdout);
+                    }
+                    eprintln!("\nmsdos: DOS is waiting for keyboard input but stdin is closed; giving up");
+                    break 124;
+                }
+            }
         }
         // serial
         for (i, u) in uarts.borrow_mut().iter_mut().enumerate() {
@@ -831,6 +840,30 @@ fn run(o: Opts, _login: bool) -> i32 {
     }
     drop(raw);
     code
+}
+
+/// Move queued host keys into the BIOS keyboard buffer while it has room (15 keys).
+fn feed_keys(glue: &mut Glue, m: &mut Machine<FlatMemory, PortIo>) {
+    let mut fed = false;
+    while let Some(&(s, a)) = glue.bios.host.keys.front() {
+        let head = m.read16(BDA_SEG, 0x1A);
+        let tail = m.read16(BDA_SEG, 0x1C);
+        let (start, end) = (m.read16(BDA_SEG, 0x80), m.read16(BDA_SEG, 0x82));
+        let mut next = tail + 2;
+        if next >= end {
+            next = start;
+        }
+        if next == head {
+            break;
+        }
+        glue.bios.host.keys.pop_front();
+        m.write16(BDA_SEG, tail, (s as u16) << 8 | a as u16);
+        m.write16(BDA_SEG, 0x1C, next);
+        fed = true;
+    }
+    if fed {
+        m.raise_irq(0x09);
+    }
 }
 
 fn render(m: &mut Machine<FlatMemory, PortIo>, s: &mut Screen, out: &mut impl Write) {
