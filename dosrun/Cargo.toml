@@ -1,0 +1,19 @@
+[package]
+name = "dosrun"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "msdos: run the MS-DOS 4.00 build from this repo as a Linux command or login shell"
+
+[[bin]]
+name = "msdos"
+path = "src/main.rs"
+
+[dependencies]
+# Sibling checkout: ~/Documents/EMP-30/x86-realmode next to ~/Documents/EMP-30/msdos-rom.
+x86-realmode = { path = "../../x86-realmode", features = ["bios", "uart"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+debug = false
